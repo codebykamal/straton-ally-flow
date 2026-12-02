@@ -1,10 +1,13 @@
 import { createContext, useContext, useEffect, useState, ReactNode } from 'react';
-import { useNavigate, useLocation } from 'react-router-dom';
+import { useNavigate } from 'react-router-dom';
+import { useQueryClient } from '@tanstack/react-query';
 import { supabase } from '@/integrations/supabase/client';
 import { AuthUser, getCurrentUser, getRedirectPath } from '@/lib/auth';
 import type { Session } from '@supabase/supabase-js';
 import { toast } from '@/hooks/use-toast';
 import { ToastAction } from '@/components/ui/toast';
+import { announceInvite, readInvite } from '@/features/chat/jam-invite';
+import { notificationsPaused } from '@/features/chat/presence';
 
 interface AuthContextType {
   user: AuthUser | null;
@@ -17,6 +20,7 @@ interface AuthContextType {
 
 const AuthContext = createContext<AuthContextType | undefined>(undefined);
 const PASSWORD_RESET_PATH = '/reset-password';
+const AUTH_REDIRECT_PATHS = new Set(['/', '/login', '/forgot-password', PASSWORD_RESET_PATH]);
 
 export function AuthProvider({ children }: { children: ReactNode }) {
   const [user, setUser] = useState<AuthUser | null>(null);
@@ -24,7 +28,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   const [isLoading, setIsLoading] = useState(true);
   const [skipRedirect, setSkipRedirect] = useState(false);
   const navigate = useNavigate();
-  const location = useLocation();
+  const queryClient = useQueryClient();
 
   const fetchUser = async () => {
     const authUser = await getCurrentUser();
@@ -45,7 +49,9 @@ export function AuthProvider({ children }: { children: ReactNode }) {
         }
         
         if (event === 'SIGNED_IN' && newSession && !skipRedirect) {
-          if (location.pathname === PASSWORD_RESET_PATH) {
+          const currentPath = window.location.pathname;
+
+          if (currentPath === PASSWORD_RESET_PATH) {
             setIsLoading(false);
             return;
           }
@@ -56,10 +62,11 @@ export function AuthProvider({ children }: { children: ReactNode }) {
             // Check if this is a user creation that should skip redirect
             const shouldSkip = newSession.user?.user_metadata?.created_by_admin;
             
-            // Only redirect if we have a user with a role and we're not on admin pages
-            // and this isn't a user creation operation
-            if (authUser?.role && !location.pathname.startsWith('/admin') && !shouldSkip) {
-              const redirectPath = getRedirectPath(authUser.role);
+            // Only redirect from public auth entry points. Supabase may re-emit
+            // SIGNED_IN when a tab regains focus, and private routes must keep
+            // their current location.
+            if (authUser?.role && AUTH_REDIRECT_PATHS.has(currentPath) && !shouldSkip) {
+              const redirectPath = getRedirectPath(authUser.role, authUser.isTeamLead);
               navigate(redirectPath, { replace: true });
             }
           }, 0);
@@ -142,8 +149,11 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       .channel(`work_notifications_popup:${userId}`)
       .on(
         'postgres_changes',
-        { event: 'INSERT', schema: 'public', table: 'work_notifications', filter: `user_id=eq.${userId}` },
+        { event: '*', schema: 'public', table: 'work_notifications', filter: `user_id=eq.${userId}` },
         (payload) => {
+          // Keep the unread badge in the shell current (insert, read, delete).
+          void queryClient.invalidateQueries({ queryKey: ['notifications', 'unread', userId] });
+          if (payload.eventType !== 'INSERT') return;
           if (typeof window === 'undefined') return;
 
           const isFocused =
@@ -158,12 +168,21 @@ export function AuthProvider({ children }: { children: ReactNode }) {
             channel_id?: string | null;
             type?: string;
             action_url?: string | null;
-            metadata?: { attendance_id?: string } | null;
+            actor_id?: string | null;
+            created_at?: string;
+            metadata?: ({ attendance_id?: string } & Record<string, unknown>) | null;
           };
 
-          const url = row.action_url || (user?.role === 'admin' ? '/admin/work' : '/employee/work');
+          // Focus mode and paused notifications: it is in the list, but nothing pops up.
+          // Attendance and overtime are never paused, missing them has consequences.
+          const urgent = /^(attendance|overtime|early_checkout)_/.test(row.type ?? '');
+          if (!urgent && notificationsPaused()) return;
 
-          playNotificationSound();
+          const url = row.action_url || (user?.role === 'admin' || user?.isTeamLead ? '/admin/work' : '/employee/work');
+
+          const invite = row.type === 'huddle_started' ? readInvite(row) : null;
+          // A Jam has a sound of its own.
+          if (!invite) playNotificationSound();
 
           if (row.type === 'attendance_checkout_reminder') {
             toast({
@@ -175,6 +194,8 @@ export function AuthProvider({ children }: { children: ReactNode }) {
                 </ToastAction>
               ),
             });
+          } else if (invite) {
+            announceInvite(invite);
           } else if (isFocused) {
             toast({
               title: row.title || 'Notification',
@@ -227,7 +248,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     return () => {
       channel.unsubscribe();
     };
-  }, [session?.user?.id, user?.role]);
+  }, [session?.user?.id, user?.role, user?.isTeamLead, queryClient, navigate]);
 
   const refetch = async () => {
     await fetchUser();

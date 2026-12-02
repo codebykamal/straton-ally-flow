@@ -1,7 +1,8 @@
 import { useEffect, useState } from 'react';
-import { format } from 'date-fns';
-import { Calendar, Clock, Search, Plus, Check, X, Coffee, LogOutIcon, Edit, Trash2, Filter, RotateCcw } from 'lucide-react';
+import { endOfMonth, format, parseISO } from 'date-fns';
+import { Calendar, Clock, Search, Plus, Check, X, Coffee, LogOutIcon, Edit, Trash2, Filter, RotateCcw, Download } from 'lucide-react';
 import { Button } from '@/components/ui/button';
+import { confirmDialog } from '@/components/ui/confirm-dialog';
 import { Input } from '@/components/ui/input';
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card';
 import { Badge } from '@/components/ui/badge';
@@ -30,15 +31,40 @@ import {
 } from '@/components/ui/select';
 import { Label } from '@/components/ui/label';
 import { formatTime12h } from '@/lib/utils';
+import { downloadCsv } from '@/lib/csv';
 import { formatTimeOnlyInTimeZone, PAKISTAN_TIME_ZONE, UK_TIME_ZONE, zonedTimeToUtc } from '@/lib/timezones';
 import { supabase } from '@/integrations/supabase/client';
 import { useToast } from '@/hooks/use-toast';
+import { useAuth } from '@/hooks/useAuth';
+import { MonthlyAttendanceChart } from '@/components/admin/MonthlyAttendanceChart';
+
+const ATTENDANCE_GRACE_MINUTES = 15;
+const EXPORT_PAGE_SIZE = 1000;
+
+/** Employee number, office and name for a set of employee ids, in two queries. */
+async function lookupEmployees(employeeIds: string[]) {
+  const ids = [...new Set(employeeIds)];
+  const result = new Map<string, { employee_id: string; office_id: string | null; full_name: string }>();
+  if (ids.length === 0) return result;
+  const { data: emps } = await supabase.from('employees').select('id, employee_id, user_id, office_id').in('id', ids);
+  const userIds = [...new Set((emps ?? []).map((e) => e.user_id).filter(Boolean))];
+  const names = new Map<string, string>();
+  if (userIds.length > 0) {
+    const { data: profiles } = await supabase.from('profiles').select('id, full_name').in('id', userIds);
+    profiles?.forEach((p) => names.set(p.id, p.full_name ?? 'Unknown'));
+  }
+  for (const e of emps ?? []) {
+    result.set(e.id, { employee_id: e.employee_id, office_id: e.office_id, full_name: names.get(e.user_id) ?? 'Unknown' });
+  }
+  return result;
+}
 
 interface AttendanceRecord {
   id: string;
   date: string;
   in_time: string | null;
   out_time: string | null;
+  check_in_at: string | null;
   status: string;
   attendance_time_zone_name: string | null;
   attendance_time_zone: string | null;
@@ -99,11 +125,27 @@ interface OvertimeRequestRow {
   employee?: { employee_id: string; full_name?: string };
 }
 
+interface MonthlyAttendanceExportRow {
+  date: string;
+  in_time: string | null;
+  out_time: string | null;
+  check_in_at: string | null;
+  status: string;
+  attendance_time_zone_name: string | null;
+  attendance_time_zone: string | null;
+  break_total_minutes: number;
+  total_work_minutes: number | null;
+  employee_id: string;
+}
+
 export default function Attendance() {
+  const { user } = useAuth();
   const [attendance, setAttendance] = useState<AttendanceRecord[]>([]);
   const [employees, setEmployees] = useState<Employee[]>([]);
   const [offices, setOffices] = useState<Office[]>([]);
   const [selectedDate, setSelectedDate] = useState(format(new Date(), 'yyyy-MM-dd'));
+  const [exportMonth, setExportMonth] = useState(format(new Date(), 'yyyy-MM'));
+  const [isExporting, setIsExporting] = useState(false);
   const [isLoading, setIsLoading] = useState(true);
   const [isDialogOpen, setIsDialogOpen] = useState(false);
   const [editingRecord, setEditingRecord] = useState<AttendanceRecord | null>(null);
@@ -154,6 +196,13 @@ export default function Attendance() {
     return hours * 60 + minutes;
   };
 
+  const hasCheckIn = (record: Pick<AttendanceRecord, 'in_time' | 'check_in_at'>) => Boolean(record.in_time || record.check_in_at);
+
+  const getEffectiveStatus = (record: Pick<AttendanceRecord, 'status' | 'in_time' | 'check_in_at'>) => {
+    if (hasCheckIn(record) && record.status === 'absent') return 'present';
+    return record.status;
+  };
+
   const dateTimeIso = (date: string, time: string) => {
     if (!date || !time) return null;
     return zonedTimeToUtc(date, time, PAKISTAN_TIME_ZONE)?.toISOString() ?? null;
@@ -187,11 +236,129 @@ export default function Attendance() {
     });
   };
 
+  const formatStatusLabel = (status: string) => status
+    .split('_')
+    .map((part) => part.charAt(0).toUpperCase() + part.slice(1))
+    .join(' ');
+
+  const handleExportMonthlyAttendance = async () => {
+    if (!exportMonth) return;
+
+    setIsExporting(true);
+    try {
+      const monthStart = `${exportMonth}-01`;
+      const monthEnd = format(endOfMonth(parseISO(monthStart)), 'yyyy-MM-dd');
+      const records: MonthlyAttendanceExportRow[] = [];
+
+      for (let from = 0; ; from += EXPORT_PAGE_SIZE) {
+        const { data, error } = await supabase
+          .from('attendance')
+          .select(`
+            date,
+            in_time,
+            out_time,
+            check_in_at,
+            status,
+            attendance_time_zone_name,
+            attendance_time_zone,
+            break_total_minutes,
+            total_work_minutes,
+            employee_id
+          `)
+          .gte('date', monthStart)
+          .lte('date', monthEnd)
+          .order('date', { ascending: true })
+          .order('employee_id', { ascending: true })
+          .range(from, from + EXPORT_PAGE_SIZE - 1);
+
+        if (error) throw error;
+
+        const page = (data ?? []) as MonthlyAttendanceExportRow[];
+        records.push(...page);
+        if (page.length < EXPORT_PAGE_SIZE) break;
+      }
+
+      const employeesById = new Map(employees.map((employee) => [employee.id, employee]));
+      const exportRows = records.flatMap((record) => {
+        const employee = employeesById.get(record.employee_id);
+
+        // Keep team-lead exports limited to employees loaded for their office.
+        if (user?.isTeamLead && !employee) return [];
+
+        const effectiveStatus = getEffectiveStatus(record);
+        return [[
+          employee?.employee_id ?? '',
+          employee?.full_name ?? 'Unknown',
+          employee?.office_name ?? 'No office',
+          record.date,
+          format(parseISO(record.date), 'EEEE'),
+          formatStatusLabel(effectiveStatus),
+          formatTime12h(record.in_time),
+          formatTime12h(record.out_time),
+          formatWorkMinutes(record.break_total_minutes),
+          formatWorkMinutes(record.total_work_minutes),
+          record.attendance_time_zone_name ?? '',
+          record.attendance_time_zone ?? '',
+        ]];
+      });
+
+      if (exportRows.length === 0) {
+        toast({
+          title: 'No attendance to export',
+          description: `There are no attendance records for ${format(parseISO(monthStart), 'MMMM yyyy')}.`,
+        });
+        return;
+      }
+
+      downloadCsv(
+        `attendance-${exportMonth}.csv`,
+        [
+          'Employee ID',
+          'Employee Name',
+          'Office',
+          'Date',
+          'Day',
+          'Status',
+          'In Time',
+          'Out Time',
+          'Break (HH:MM)',
+          'Worked (HH:MM)',
+          'Time Zone Name',
+          'Time Zone',
+        ],
+        exportRows,
+      );
+
+      toast({
+        title: 'Attendance exported',
+        description: `${exportRows.length} records exported for ${format(parseISO(monthStart), 'MMMM yyyy')}.`,
+      });
+    } catch (error) {
+      console.error('Error exporting monthly attendance:', error);
+      toast({
+        title: 'Export failed',
+        description: 'The monthly attendance report could not be created. Please try again.',
+        variant: 'destructive',
+      });
+    } finally {
+      setIsExporting(false);
+    }
+  };
+
   const fetchEmployees = async () => {
-    const { data: employeesData } = await supabase
+    if (user?.isTeamLead && !user.officeId) {
+      setEmployees([]);
+      return;
+    }
+
+    let employeesQuery = supabase
       .from('employees')
       .select('id, employee_id, user_id, office_id')
       .order('employee_id');
+    if (user?.isTeamLead && user.officeId) {
+      employeesQuery = employeesQuery.eq('office_id', user.officeId);
+    }
+    const { data: employeesData } = await employeesQuery;
 
     if (employeesData) {
       const officeIds = [...new Set(employeesData.map((emp) => emp.office_id).filter(Boolean))] as string[];
@@ -201,26 +368,33 @@ export default function Attendance() {
         officeRows?.forEach((office) => officesById.set(office.id, office.name));
       }
 
-      const withNames = await Promise.all(
-        employeesData.map(async (emp) => {
-          const { data: profile } = await supabase
-            .from('profiles')
-            .select('full_name')
-            .eq('id', emp.user_id)
-            .single();
-          return {
-            ...emp,
-            full_name: profile?.full_name || 'Unknown',
-            office_name: emp.office_id ? officesById.get(emp.office_id) ?? null : null,
-          };
-        })
+      const names = new Map<string, string>();
+      const userIds = [...new Set(employeesData.map((emp) => emp.user_id).filter(Boolean))];
+      if (userIds.length > 0) {
+        const { data: profiles } = await supabase.from('profiles').select('id, full_name').in('id', userIds);
+        profiles?.forEach((p) => names.set(p.id, p.full_name ?? 'Unknown'));
+      }
+      setEmployees(
+        employeesData.map((emp) => ({
+          ...emp,
+          full_name: names.get(emp.user_id) || 'Unknown',
+          office_name: emp.office_id ? officesById.get(emp.office_id) ?? null : null,
+        })),
       );
-      setEmployees(withNames);
     }
   };
 
   const fetchOffices = async () => {
-    const { data, error } = await supabase.from('offices').select('id, name').order('name');
+    if (user?.isTeamLead && !user.officeId) {
+      setOffices([]);
+      return;
+    }
+
+    let officesQuery = supabase.from('offices').select('id, name').order('name');
+    if (user?.isTeamLead && user.officeId) {
+      officesQuery = officesQuery.eq('id', user.officeId);
+    }
+    const { data, error } = await officesQuery;
     if (error) {
       console.error('Error fetching offices:', error);
       return;
@@ -243,6 +417,7 @@ export default function Attendance() {
           date,
           in_time,
           out_time,
+          check_in_at,
           break_duration,
           break_total_minutes,
           status,
@@ -251,7 +426,12 @@ export default function Attendance() {
           check_in_uk_time,
           check_out_uk_time,
           total_work_minutes,
-          employee_id
+          employee_id,
+          emp:employees!attendance_employee_id_fkey (
+            id, employee_id, user_id, office_id, custom_work_start_time, custom_work_end_time,
+            office:offices ( name ),
+            template:duty_schedule_templates ( start_time, end_time, work_days )
+          )
         `)
         .eq('date', selectedDate)
         .order('created_at', { ascending: false });
@@ -262,63 +442,47 @@ export default function Attendance() {
         const dayNames = ['sunday', 'monday', 'tuesday', 'wednesday', 'thursday', 'friday', 'saturday'];
         const selectedDayName = dayNames[new Date(selectedDate + 'T12:00:00').getDay()];
 
-        const withEmployeeInfo = await Promise.all(
-          data.map(async (record) => {
-            const { data: emp } = await supabase
-              .from('employees')
-              .select('id, employee_id, user_id, office_id, duty_schedule_template_id, custom_work_start_time, custom_work_end_time')
-              .eq('id', record.employee_id)
-              .single();
+        // One extra query for names (employees.user_id has no FK to profiles, so it can't be embedded).
+        const userIds = [...new Set(data.map((r) => r.emp?.user_id).filter((id): id is string => Boolean(id)))];
+        const names = new Map<string, string>();
+        if (userIds.length > 0) {
+          const { data: profiles } = await supabase.from('profiles').select('id, full_name').in('id', userIds);
+          for (const p of profiles ?? []) names.set(p.id, p.full_name ?? 'Unknown');
+        }
 
-            let fullName = 'Unknown';
-            let officeName: string | null = null;
-            let scheduleStart: string | null = null;
-            let scheduleEnd: string | null = null;
+        const withEmployeeInfo = data.map((row) => {
+          const { emp, ...record } = row;
+          if (user?.isTeamLead && (!user.officeId || emp?.office_id !== user.officeId)) {
+            return null;
+          }
 
-            if (emp) {
-              const { data: profile } = await supabase
-                .from('profiles')
-                .select('full_name')
-                .eq('id', emp.user_id)
-                .single();
-              fullName = profile?.full_name || 'Unknown';
-
-              if (emp.office_id) {
-                const { data: office } = await supabase.from('offices').select('name').eq('id', emp.office_id).single();
-                officeName = office?.name ?? null;
-              }
-
-              if (emp.custom_work_start_time) scheduleStart = String(emp.custom_work_start_time).slice(0, 8);
-              if (emp.custom_work_end_time) scheduleEnd = String(emp.custom_work_end_time).slice(0, 8);
-              if ((!scheduleStart || !scheduleEnd) && emp.duty_schedule_template_id) {
-                const { data: template } = await supabase
-                  .from('duty_schedule_templates')
-                  .select('start_time, end_time, work_days')
-                  .eq('id', emp.duty_schedule_template_id)
-                  .single();
-                const workDays = (template?.work_days as string[] | null) ?? [];
-                if (template && workDays.map((d) => d?.toLowerCase()).includes(selectedDayName)) {
-                  if (!scheduleStart && template.start_time) scheduleStart = String(template.start_time).slice(0, 8);
-                  if (!scheduleEnd && template.end_time) scheduleEnd = String(template.end_time).slice(0, 8);
-                }
-              }
+          let scheduleStart: string | null = null;
+          let scheduleEnd: string | null = null;
+          if (emp?.custom_work_start_time) scheduleStart = String(emp.custom_work_start_time).slice(0, 8);
+          if (emp?.custom_work_end_time) scheduleEnd = String(emp.custom_work_end_time).slice(0, 8);
+          const template = emp?.template;
+          if ((!scheduleStart || !scheduleEnd) && template) {
+            const workDays = (template.work_days as string[] | null) ?? [];
+            if (workDays.map((d) => d?.toLowerCase()).includes(selectedDayName)) {
+              if (!scheduleStart && template.start_time) scheduleStart = String(template.start_time).slice(0, 8);
+              if (!scheduleEnd && template.end_time) scheduleEnd = String(template.end_time).slice(0, 8);
             }
+          }
 
-            return {
-              ...record,
-              employee: {
-                id: emp?.id || '',
-                employee_id: emp?.employee_id || '',
-                full_name: fullName,
-                office_id: emp?.office_id ?? null,
-                office_name: officeName,
-              },
-              scheduleStart: scheduleStart ?? null,
-              scheduleEnd: scheduleEnd ?? null,
-            };
-          })
-        );
-        setAttendance(withEmployeeInfo);
+          return {
+            ...record,
+            employee: {
+              id: emp?.id || '',
+              employee_id: emp?.employee_id || '',
+              full_name: (emp?.user_id && names.get(emp.user_id)) || 'Unknown',
+              office_id: emp?.office_id ?? null,
+              office_name: emp?.office?.name ?? null,
+            },
+            scheduleStart,
+            scheduleEnd,
+          };
+        });
+        setAttendance(withEmployeeInfo.filter((record): record is AttendanceRecord => Boolean(record)));
       }
     } catch (error) {
       console.error('Error fetching attendance:', error);
@@ -330,11 +494,11 @@ export default function Attendance() {
   useEffect(() => {
     fetchEmployees();
     fetchOffices();
-  }, []);
+  }, [user?.isTeamLead, user?.officeId]);
 
   useEffect(() => {
     fetchAttendance();
-  }, [selectedDate]);
+  }, [selectedDate, user?.isTeamLead, user?.officeId]);
 
   const handleAddAttendance = async () => {
     if (!newAttendance.employeeId) {
@@ -450,7 +614,12 @@ export default function Attendance() {
   };
 
   const handleDeleteAttendance = async (record: AttendanceRecord) => {
-    const confirmed = window.confirm(`Delete attendance record for ${record.employee.full_name} on ${format(new Date(record.date + 'T12:00:00'), 'MMM d, yyyy')}?`);
+    const confirmed = await confirmDialog({
+      title: `Delete the attendance record for ${record.employee.full_name}?`,
+      description: `${format(new Date(record.date + 'T12:00:00'), 'MMM d, yyyy')}. This cannot be undone.`,
+      confirmLabel: 'Delete record',
+      destructive: true,
+    });
     if (!confirmed) return;
 
     setDeletingRecordId(record.id);
@@ -485,21 +654,12 @@ export default function Attendance() {
       if (error) throw error;
 
       if (data?.length) {
-        const withNames = await Promise.all(
-          (data as EarlyCheckoutRequestRow[]).map(async (row) => {
-            const { data: emp } = await supabase
-              .from('employees')
-              .select('id, employee_id, user_id')
-              .eq('id', row.employee_id)
-              .single();
-            if (!emp) return { ...row, employee: { employee_id: '', full_name: 'Unknown' } };
-            const { data: profile } = await supabase.from('profiles').select('full_name').eq('id', emp.user_id).single();
-            return {
-              ...row,
-              employee: { employee_id: emp.employee_id, full_name: profile?.full_name ?? 'Unknown' },
-            };
-          }),
-        );
+        const people = await lookupEmployees((data as EarlyCheckoutRequestRow[]).map((row) => row.employee_id));
+        const withNames = (data as EarlyCheckoutRequestRow[]).flatMap((row) => {
+          const emp = people.get(row.employee_id);
+          if (user?.isTeamLead && (!user.officeId || emp?.office_id !== user.officeId)) return [];
+          return [{ ...row, employee: { employee_id: emp?.employee_id ?? '', full_name: emp?.full_name ?? 'Unknown' } }];
+        });
         setEarlyRequests(withNames);
       } else {
         setEarlyRequests([]);
@@ -521,21 +681,12 @@ export default function Attendance() {
       if (error) throw error;
 
       if (data?.length) {
-        const withNames = await Promise.all(
-          (data as OvertimeRequestRow[]).map(async (row) => {
-            const { data: emp } = await supabase
-              .from('employees')
-              .select('id, employee_id, user_id')
-              .eq('id', row.employee_id)
-              .single();
-            if (!emp) return { ...row, employee: { employee_id: '', full_name: 'Unknown' } };
-            const { data: profile } = await supabase.from('profiles').select('full_name').eq('id', emp.user_id).single();
-            return {
-              ...row,
-              employee: { employee_id: emp.employee_id, full_name: profile?.full_name ?? 'Unknown' },
-            };
-          }),
-        );
+        const people = await lookupEmployees((data as OvertimeRequestRow[]).map((row) => row.employee_id));
+        const withNames = (data as OvertimeRequestRow[]).flatMap((row) => {
+          const emp = people.get(row.employee_id);
+          if (user?.isTeamLead && (!user.officeId || emp?.office_id !== user.officeId)) return [];
+          return [{ ...row, employee: { employee_id: emp?.employee_id ?? '', full_name: emp?.full_name ?? 'Unknown' } }];
+        });
         setOvertimeRequests(withNames);
       } else {
         setOvertimeRequests([]);
@@ -645,7 +796,7 @@ export default function Attendance() {
   useEffect(() => {
     fetchEarlyCheckoutRequests();
     fetchOvertimeRequests();
-  }, [selectedDate]);
+  }, [selectedDate, user?.isTeamLead, user?.officeId]);
 
   /** Compare two time strings "HH:mm:ss" or "HH:mm". Returns -1 if a < b, 0 if equal, 1 if a > b */
   const compareTime = (a: string | null | undefined, b: string | null | undefined): number => {
@@ -665,8 +816,10 @@ export default function Attendance() {
     return 0;
   };
 
-  const getStatusBadge = (status: string) => {
-    switch (status) {
+  const getStatusBadge = (record: AttendanceRecord) => {
+    const effectiveStatus = getEffectiveStatus(record);
+
+    switch (effectiveStatus) {
       case 'present':
         return <Badge className="badge-success"><Check className="h-3 w-3 mr-1" />Present</Badge>;
       case 'absent':
@@ -676,18 +829,26 @@ export default function Attendance() {
       case 'leave':
         return <Badge className="badge-info">On Leave</Badge>;
       default:
-        return <Badge variant="secondary">{status}</Badge>;
+        return <Badge variant="secondary">{effectiveStatus}</Badge>;
     }
   };
 
   const getTimingBadges = (record: AttendanceRecord) => {
     const badges: React.ReactNode[] = [];
-    const { in_time, out_time, status, scheduleStart, scheduleEnd } = record;
-    if (status === 'absent') return badges;
+    const { in_time, out_time, scheduleStart, scheduleEnd } = record;
+    if (getEffectiveStatus(record) === 'absent') return badges;
     if (scheduleStart && in_time) {
-      const cmpIn = compareTime(in_time, scheduleStart);
-      if (cmpIn < 0) badges.push(<Badge key="early-in" variant="secondary" className="text-xs bg-green-100 text-green-800 border-0">Early check-in</Badge>);
-      if (cmpIn > 0) badges.push(<Badge key="late" variant="secondary" className="text-xs bg-amber-100 text-amber-800 border-0">Late</Badge>);
+      const inMinutes = timeToMinutes(in_time);
+      const startMinutes = timeToMinutes(scheduleStart);
+      if (inMinutes !== null && startMinutes !== null) {
+        if (inMinutes < startMinutes) {
+          badges.push(<Badge key="early-in" variant="secondary" className="text-xs bg-green-100 text-green-800 border-0">Early check-in</Badge>);
+        } else if (inMinutes > startMinutes && inMinutes <= startMinutes + ATTENDANCE_GRACE_MINUTES) {
+          badges.push(<Badge key="grace-period" variant="secondary" className="text-xs bg-blue-100 text-blue-800 border-0">Grace period</Badge>);
+        } else if (inMinutes > startMinutes + ATTENDANCE_GRACE_MINUTES) {
+          badges.push(<Badge key="late" variant="secondary" className="text-xs bg-amber-100 text-amber-800 border-0">Late</Badge>);
+        }
+      }
     }
     if (scheduleEnd && out_time) {
       const cmpOut = compareTime(out_time, scheduleEnd);
@@ -703,7 +864,7 @@ export default function Attendance() {
       || record.employee.employee_id.toLowerCase().includes(q);
     const matchesOffice = filters.officeId === '_all'
       || (filters.officeId === '_unassigned' ? !record.employee.office_id : record.employee.office_id === filters.officeId);
-    const matchesStatus = filters.status === '_all' || record.status === filters.status;
+    const matchesStatus = filters.status === '_all' || getEffectiveStatus(record) === filters.status;
 
     const from = timeToMinutes(filters.timeFrom);
     const to = timeToMinutes(filters.timeTo);
@@ -723,7 +884,26 @@ export default function Attendance() {
           <h1 className="text-2xl md:text-3xl font-display font-bold text-foreground">Attendance</h1>
           <p className="text-muted-foreground mt-1">Track and manage employee attendance</p>
         </div>
-        <Dialog open={isDialogOpen} onOpenChange={setIsDialogOpen}>
+        <div className="flex w-full flex-col gap-2 sm:w-auto lg:flex-row lg:items-center">
+          <div className="flex items-center gap-2">
+            <Input
+              aria-label="Attendance export month"
+              type="month"
+              value={exportMonth}
+              onChange={(event) => setExportMonth(event.target.value)}
+              className="min-w-0 flex-1 sm:w-40 sm:flex-none"
+            />
+            <Button
+              variant="outline"
+              onClick={handleExportMonthlyAttendance}
+              disabled={isExporting || !exportMonth || employees.length === 0}
+              className="shrink-0"
+            >
+              <Download data-icon="inline-start" />
+              {isExporting ? 'Exporting…' : 'Export CSV'}
+            </Button>
+          </div>
+          <Dialog open={isDialogOpen} onOpenChange={setIsDialogOpen}>
           <DialogTrigger asChild>
             <Button variant="accent" size="lg" className="w-full sm:w-auto">
               <Plus className="h-5 w-5 mr-2" />
@@ -815,8 +995,11 @@ export default function Attendance() {
               </Button>
             </div>
           </DialogContent>
-        </Dialog>
+          </Dialog>
+        </div>
       </div>
+
+      <MonthlyAttendanceChart employees={employees} initialMonth={selectedDate} />
 
       {/* Early check-out requests */}
       <Card className="card-elevated">
@@ -1202,7 +1385,7 @@ export default function Attendance() {
                     <TableCell className="font-medium tabular-nums">{formatWorkMinutes(record.total_work_minutes)}</TableCell>
                     <TableCell>
                       <div className="flex flex-wrap gap-1.5 items-center">
-                        {getStatusBadge(record.status)}
+                        {getStatusBadge(record)}
                         {getTimingBadges(record)}
                       </div>
                     </TableCell>

@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useState } from 'react';
 import { useNavigate } from 'react-router-dom';
-import { Bell, Check, AtSign, MessageSquare, Trash2, Loader2, ArrowUpRight, Clock, AlarmClock, Timer, ShieldCheck, ShieldX } from 'lucide-react';
+import { Bell, Check, AtSign, Headphones, MessageSquare, MessageSquareReply, Trash2, Loader2, ArrowUpRight, Clock, AlarmClock, Timer, ShieldCheck, ShieldX } from 'lucide-react';
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card';
 import { Button } from '@/components/ui/button';
 import { Badge } from '@/components/ui/badge';
@@ -14,6 +14,9 @@ import { useAuth } from '@/hooks/useAuth';
 type WorkNotificationType =
   | 'mention'
   | 'message'
+  | 'huddle_started'
+  | 'chat_reminder'
+  | 'thread_reply'
   | 'attendance_checkout_reminder'
   | 'attendance_auto_checkout'
   | 'overtime_request'
@@ -47,6 +50,9 @@ interface ProfileLite {
 const notificationTypes: WorkNotificationType[] = [
   'mention',
   'message',
+  'huddle_started',
+  'chat_reminder',
+  'thread_reply',
   'attendance_checkout_reminder',
   'attendance_auto_checkout',
   'overtime_request',
@@ -62,6 +68,9 @@ const normalizeNotificationType = (type: string): WorkNotificationType =>
 const notificationTypeLabels: Record<WorkNotificationType, string> = {
   mention: 'Mention',
   message: 'Message',
+  huddle_started: 'Jam',
+  chat_reminder: 'Message reminder',
+  thread_reply: 'Thread reply',
   attendance_checkout_reminder: 'Checkout reminder',
   attendance_auto_checkout: 'Auto checkout',
   overtime_request: 'Overtime request',
@@ -259,6 +268,12 @@ export function Notifications() {
         return <AtSign className="h-4 w-4 text-blue-600" />;
       case 'message':
         return <MessageSquare className="h-4 w-4 text-green-600" />;
+      case 'huddle_started':
+        return <Headphones className="h-4 w-4 text-primary" />;
+      case 'chat_reminder':
+        return <AlarmClock className="h-4 w-4 text-primary" />;
+      case 'thread_reply':
+        return <MessageSquareReply className="h-4 w-4 text-blue-600" />;
       case 'attendance_checkout_reminder':
         return <AlarmClock className="h-4 w-4 text-amber-600" />;
       case 'attendance_auto_checkout':
@@ -435,7 +450,7 @@ export function Notifications() {
       notification.type === 'overtime_declined' ||
       notification.type === 'early_checkout_response'
     ) {
-      return user?.role === 'admin' ? '/admin/attendance' : '/employee/attendance';
+      return user?.role === 'admin' || user?.isTeamLead ? '/admin/attendance' : '/employee/attendance';
     }
     if (notification.type === 'overtime_request') {
       return '/admin/attendance';
@@ -443,7 +458,7 @@ export function Notifications() {
     if (notification.type === 'early_checkout_request') {
       return '/admin/attendance';
     }
-    return user?.role === 'admin' ? '/admin/work' : '/employee/work';
+    return user?.role === 'admin' || user?.isTeamLead ? '/admin/work' : '/employee/work';
   };
 
   const handleBulkDelete = async () => {
@@ -536,7 +551,7 @@ export function Notifications() {
 
                 <Button variant="outline" size="sm" onClick={() => openNotification(notification)}>
                   <ArrowUpRight className="h-3 w-3 mr-1" />
-                  {notification.type === 'overtime_request' ? 'Review' : 'Open'}
+                  {notification.type === 'huddle_started' ? 'Join Jam' : notification.type === 'overtime_request' ? 'Review' : 'Open'}
                 </Button>
 
                 {!notification.is_read ? (

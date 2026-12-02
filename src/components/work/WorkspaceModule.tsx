@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 /* eslint-disable @typescript-eslint/no-explicit-any */
 import { useNavigate } from 'react-router-dom';
+import { confirmDialog } from '@/components/ui/confirm-dialog';
 import {
   Briefcase,
   Calendar,
@@ -74,6 +75,7 @@ import {
 } from '@/lib/work';
 import { Avatar, AvatarFallback, AvatarImage } from '@/components/ui/avatar';
 import { Badge } from '@/components/ui/badge';
+import { ChatFilePreview } from '@/features/chat/components/ChatFilePreview';
 import { Button } from '@/components/ui/button';
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card';
 import {
@@ -839,7 +841,13 @@ export function WorkspaceModule({ mode, initialTab = 'tasks' }: WorkspaceModuleP
 
   const handleDeleteMessage = async (message: WorkChatMessage) => {
     if (!user?.id || message.user_id !== user.id) return;
-    if (!window.confirm('Delete this message?')) return;
+    const confirmed = await confirmDialog({
+      title: 'Delete this message?',
+      description: 'This cannot be undone.',
+      confirmLabel: 'Delete',
+      destructive: true,
+    });
+    if (!confirmed) return;
 
     const previous = messages;
     setMessages((current) => current.filter((row) => row.id !== message.id));
@@ -2178,13 +2186,22 @@ function ChatAttachmentPreview({ attachment }: { attachment: WorkChatAttachment 
   const isImage = attachment.type.startsWith('image/');
   const previewUrl = attachment.url || attachment.download_url || '';
   const downloadUrl = attachment.download_url || attachment.url || '';
+  const [preview, setPreview] = useState(false);
+  const link = { data: { url: previewUrl, download: downloadUrl, type: attachment.type }, isLoading: false, error: null };
 
   return (
     <div className="overflow-hidden rounded-md border bg-background">
+      {preview ? (
+        <ChatFilePreview
+          file={{ file_name: attachment.name, mime_type: attachment.type, size_bytes: attachment.size, storage_path: previewUrl }}
+          useLink={() => link}
+          onClose={() => setPreview(false)}
+        />
+      ) : null}
       {isImage && previewUrl ? (
-        <a href={previewUrl} target="_blank" rel="noreferrer">
+        <button type="button" onClick={() => setPreview(true)} aria-label={`Preview ${attachment.name}`} className="block w-full cursor-zoom-in">
           <img src={previewUrl} alt={attachment.name} className="h-36 w-full object-cover" />
-        </a>
+        </button>
       ) : isImage ? (
         <div className="flex h-36 items-center justify-center bg-muted text-xs text-muted-foreground">
           Image preview unavailable
